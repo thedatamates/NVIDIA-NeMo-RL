@@ -30,16 +30,20 @@ the path so we can access megatron.{training,legacy,inference,...}
 Since users may pip install NeMo RL, this is a convenience so they do not
 have to manually run with PYTHONPATH=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM.
 """
-megatron_path = (
-    Path(__file__).parent.parent
+repo_root = Path(__file__).resolve().parent.parent
+candidate_megatron_paths = (
+    repo_root.parent / "megatron-lm",
+    repo_root
     / "3rdparty"
     / "Megatron-Bridge-workspace"
     / "Megatron-Bridge"
     / "3rdparty"
-    / "Megatron-LM"
+    / "Megatron-LM",
 )
-if megatron_path.exists() and str(megatron_path) not in sys.path:
-    sys.path.append(str(megatron_path))
+for megatron_path in candidate_megatron_paths:
+    if megatron_path.exists() and str(megatron_path) not in sys.path:
+        sys.path.append(str(megatron_path))
+        break
 
 from nemo_rl.package_info import (
     __contact_emails__,
