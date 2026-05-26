@@ -106,14 +106,20 @@ class SequencePackingLossWrapper:
                 hasattr(self.loss_fn, "use_linear_ce_fusion")
                 and self.loss_fn.use_linear_ce_fusion
             ):
-                # Linear CE fusion returns precomputed token logprobs where shape
-                # can be shorter by 1 token than padded sequence metadata.
-                # Use slicing (clamped end) to avoid narrow() OOB on packed tails.
-                logit_start = seq_start // cp_size
-                logit_end = min(
-                    (seq_start + padded_seq_lengths[seq_idx]) // cp_size,
-                    next_token_logits.shape[1],
-                )
+                # Linear CE fusion returns precomputed token logprobs. With CP,
+                # Force's chunked hidden-state path all-gathers those logprobs
+                # back to packed global sequence order so the loss mask keeps
+                # the same shape as the normal full-logits path.
+                global_end = seq_start + padded_seq_lengths[seq_idx]
+                if cp_size > 1 and next_token_logits.shape[1] >= global_end:
+                    logit_start = seq_start
+                    logit_end = min(global_end, next_token_logits.shape[1])
+                else:
+                    logit_start = seq_start // cp_size
+                    logit_end = min(
+                        global_end // cp_size,
+                        next_token_logits.shape[1],
+                    )
                 logit_slice_idxs = slice(logit_start, logit_end)
                 next_token_logits_slice = next_token_logits[:, logit_slice_idxs]
             else:

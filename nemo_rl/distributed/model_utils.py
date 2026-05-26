@@ -1841,12 +1841,12 @@ def from_parallel_hidden_states_to_logprobs(
     inference_only: bool = False,
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     chunk_size: Optional[int] = None,
+    target_is_pre_rolled: bool = False,
+    logit_softcap_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Get log probabilities from TP sharded hidden states."""
-    target = target.roll(shifts=-1, dims=-1)
-    assert cp_group is None or torch.distributed.get_world_size(cp_group) == 1, (
-        "Context parallelism is not supported for linear CE fusion loss"
-    )
+    if not target_is_pre_rolled:
+        target = target.roll(shifts=-1, dims=-1)
     logprobs: torch.Tensor = ChunkedDistributedHiddenStatesToLogprobs.apply(  # type: ignore
         tensor_parallel_hidden_states,
         target,
@@ -1856,8 +1856,13 @@ def from_parallel_hidden_states_to_logprobs(
         chunk_size,
         tp_group,
         inference_only,
+        logit_softcap_scale,
     ).contiguous()
+    if cp_group is not None and torch.distributed.get_world_size(cp_group) > 1:
+        logprobs = allgather_cp_sharded_tensor(logprobs, cp_group, seq_dim=1)
 
+    if target_is_pre_rolled:
+        return logprobs
     return logprobs[:, :-1]
 
 
@@ -1875,6 +1880,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
         chunk_size: int,
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
+        logit_softcap_scale: Optional[float] = None,
     ) -> torch.Tensor:
         target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
         masked_target = target - vocab_start_index
@@ -1905,6 +1911,8 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
                 output_weight_layer.T,
             )
             logits = logits.to(dtype=torch.float32).transpose(0, 1).contiguous()
+            if logit_softcap_scale:
+                logits = logit_softcap_scale * torch.tanh(logits / logit_softcap_scale)
             log_probs = _compute_distributed_log_softmax(
                 logits,
                 group=tp_group,
@@ -1938,13 +1946,14 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             )
             ctx.chunk_size = chunk_size
             ctx.tp_group = tp_group
+            ctx.logit_softcap_scale = logit_softcap_scale
 
         return log_probs
 
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor, None, torch.Tensor, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, None, torch.Tensor | None, None, None, None, None, None, None]:
         grad_output = grad_outputs[0]
         # the tensor_parallel_hidden_states is already all gathered in the forward pass
         (
@@ -1966,13 +1975,16 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             tensor_parallel_hidden_states = torch.cat(all_hidden_states, dim=0)
         chunk_size = ctx.chunk_size
         tp_group = ctx.tp_group
+        logit_softcap_scale = ctx.logit_softcap_scale
         # this is the vocab size for this partition when the output_layer is a ColumnParallelLinear
         partition_vocab_size = output_weight_layer.size(0)
         seq_size = int(tensor_parallel_hidden_states.shape[0])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
-        all_grad_input_hidden_states = []
-        all_grad_input_output_layer = []
-        grad_input_output_layer = torch.zeros_like(output_weight_layer)
+        grad_hidden_states = torch.empty_like(tensor_parallel_hidden_states)
+        needs_weight_grad = ctx.needs_input_grad[2]
+        grad_input_output_layer = (
+            torch.zeros_like(output_weight_layer) if needs_weight_grad else None
+        )
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * chunk_size
             chunk_end = min(seq_size, (chunk_idx + 1) * chunk_size)
@@ -1982,6 +1994,12 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
                 output_weight_layer.T,
             )
             logits = logits.to(dtype=torch.float32).transpose(0, 1).contiguous()
+            if logit_softcap_scale:
+                tanh_logits = torch.tanh(logits / logit_softcap_scale)
+                logits = logit_softcap_scale * tanh_logits
+                softcap_grad = 1.0 - tanh_logits.square()
+            else:
+                softcap_grad = None
             softmax_output = _compute_distributed_log_softmax(
                 logits,
                 group=tp_group,
@@ -1996,33 +2014,50 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             grad_input = is_chosen.float().sub_(softmax_output)
             used_grad_output = grad_output[:, chunk_start:chunk_end]
             grad_input.mul_(used_grad_output.unsqueeze(dim=-1))
-            grad_input_hidden_states = torch.matmul(
+            if softcap_grad is not None:
+                grad_input.mul_(softcap_grad)
+            grad_hidden_states_chunk = torch.matmul(
                 grad_input, output_weight_layer.to(dtype=torch.float32)
             )  # [chunk_start:chunk_end, :, :]
-            grad_input_output_layer_local = torch.einsum(
-                "bsd, bsv -> dv",
-                tensor_parallel_hidden_states[chunk_start:chunk_end, :, :]
-                .transpose(0, 1)
-                .contiguous()
-                .to(dtype=torch.float32),
-                grad_input.to(dtype=torch.float32),
+            grad_hidden_states[chunk_start:chunk_end].copy_(
+                grad_hidden_states_chunk.transpose(0, 1).to(
+                    dtype=tensor_parallel_hidden_states.dtype
+                )
             )
-            all_grad_input_hidden_states.append(grad_input_hidden_states)
-            grad_input_output_layer.add_(
-                grad_input_output_layer_local.transpose(0, 1).contiguous()
+            if grad_input_output_layer is not None:
+                grad_input_output_layer_local = torch.einsum(
+                    "bsd, bsv -> dv",
+                    tensor_parallel_hidden_states[chunk_start:chunk_end, :, :]
+                    .transpose(0, 1)
+                    .contiguous()
+                    .to(dtype=torch.float32),
+                    grad_input.to(dtype=torch.float32),
+                )
+                grad_input_output_layer.add_(
+                    grad_input_output_layer_local.transpose(0, 1).contiguous()
+                )
+
+        weight_grad = grad_input_output_layer
+        if tp_group_size == 1:
+            return (
+                grad_hidden_states,
+                None,
+                weight_grad,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
 
-        grad_input_hidden_states = (
-            torch.cat(all_grad_input_hidden_states, dim=1).transpose(0, 1).contiguous()
-        )
-        weight_grad = grad_input_output_layer
         local_seq_size = seq_size // tp_group_size
 
         sharded_grad_hidden_states = torch.empty_like(
-            grad_input_hidden_states[:local_seq_size]
+            grad_hidden_states[:local_seq_size]
         )
         grad_input_hidden_states_list = list(
-            torch.chunk(grad_input_hidden_states, chunks=tp_group_size, dim=0)
+            torch.chunk(grad_hidden_states, chunks=tp_group_size, dim=0)
         )
         torch.distributed.reduce_scatter(
             sharded_grad_hidden_states,
@@ -2040,8 +2075,8 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
-
 
 def patch_gpt_model_forward_for_linear_ce_fusion(*, chunk_size: int) -> None:
     if getattr(GPTModel, "_linear_ce_fusion_forward_patched", False):
@@ -2069,6 +2104,7 @@ def _gpt_forward_with_linear_ce_fusion(
     loss_mask: Optional[torch.Tensor] = None,
     padding_mask: Optional[torch.Tensor] = None,
     return_logprobs_for_linear_ce_fusion: bool = False,
+    labels_are_pre_rolled_for_linear_ce_fusion: bool = False,
 ) -> torch.Tensor:
     if not return_logprobs_for_linear_ce_fusion:
         return self._original_forward_for_linear_ce_fusion(
@@ -2169,6 +2205,8 @@ def _gpt_forward_with_linear_ce_fusion(
         tp_group=get_tensor_model_parallel_group(),
         cp_group=self.cp_group,
         chunk_size=self._linear_ce_fusion_chunk_size,
+        target_is_pre_rolled=labels_are_pre_rolled_for_linear_ce_fusion,
+        logit_softcap_scale=getattr(self.config, "final_logit_softcapping", None),
     )
     return logprobs
 

@@ -22,6 +22,7 @@ from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_context_parallel_group,
+    get_context_parallel_rank,
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
@@ -42,6 +43,7 @@ from nemo_rl.algorithms.loss import (
     wrap_loss_fn_with_input_preparation,
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.loss.utils import _pack_input_ids
 from nemo_rl.algorithms.utils import mask_out_neg_inf_logprobs
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
@@ -72,6 +74,7 @@ def model_forward(
     position_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     packed_seq_params: Optional[PackedSeqParams] = None,
+    linear_ce_target_ids: Optional[torch.Tensor] = None,
     defer_fp32_logits: Optional[bool] = False,
     straggler_timer: Optional[StragglerDetector] = None,
     use_linear_ce_fusion_loss: bool = False,
@@ -105,7 +108,8 @@ def model_forward(
     if defer_fp32_logits:
         additional_kwargs["fp32_output"] = False
     if use_linear_ce_fusion_loss:
-        additional_kwargs["labels"] = input_ids_cp_sharded
+        additional_kwargs["labels"] = linear_ce_target_ids
+        additional_kwargs["labels_are_pre_rolled_for_linear_ce_fusion"] = True
         # Only pass this kwarg when linear CE fusion is enabled. Older Megatron-LM
         # GPTModel.forward signatures do not accept it.
         additional_kwargs["return_logprobs_for_linear_ce_fusion"] = True
@@ -186,6 +190,19 @@ def forward_with_post_processing_fn(
     position_ids = processed_mb.position_ids
     packed_seq_params = processed_mb.packed_seq_params
     cu_seqlens_padded = processed_mb.cu_seqlens_padded
+    linear_ce_target_ids = None
+    if use_linear_ce_fusion_loss:
+        if packed_seq_params is not None and cu_seqlens_padded is not None:
+            linear_ce_target_ids = _pack_input_ids(
+                data_dict["input_ids"],
+                packed_seq_params.cu_seqlens_q,
+                cu_seqlens_padded,
+                cp_rank=get_context_parallel_rank(),
+                cp_size=get_context_parallel_world_size(),
+                roll_shift=-1,
+            )
+        else:
+            linear_ce_target_ids = input_ids_cp_sharded.roll(shifts=-1, dims=-1)
 
     # Insert hook to capture hidden states and embeddings for draft model training if draft_model is provided
     capture_context, capture = get_capture_context(model, enable_hidden_capture)
@@ -197,6 +214,7 @@ def forward_with_post_processing_fn(
             position_ids=position_ids,
             attention_mask=attention_mask,
             packed_seq_params=packed_seq_params,
+            linear_ce_target_ids=linear_ce_target_ids,
             defer_fp32_logits=defer_fp32_logits,
             straggler_timer=straggler_timer,
             use_linear_ce_fusion_loss=use_linear_ce_fusion_loss,

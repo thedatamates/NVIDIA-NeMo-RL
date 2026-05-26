@@ -16,9 +16,9 @@ import os
 from typing import Any, Callable, Optional
 
 import torch
-from megatron.bridge import AutoBridge
 from megatron.core.transformer import ModuleSpec
 
+from nemo_rl.models.megatron.bridge_factory import bridge_from_hf_pretrained
 from nemo_rl.models.policy import MegatronConfig
 
 
@@ -63,8 +63,11 @@ def import_model_from_hf_name(
         **config_overrides: Extra keyword arguments forwarded to
             ``AutoBridge.from_hf_pretrained``.
     """
-    bridge = AutoBridge.from_hf_pretrained(
-        hf_model_name, trust_remote_code=True, **config_overrides
+    bridge = bridge_from_hf_pretrained(
+        hf_model_name,
+        megatron_config,
+        trust_remote_code=True,
+        **config_overrides,
     )
 
     model_provider = bridge.to_megatron_provider(load_weights=True)
@@ -170,8 +173,11 @@ def export_model_from_megatron(
     except ImportError:
         raise ImportError("megatron.bridge.training is not available.")
 
-    bridge = AutoBridge.from_hf_pretrained(
-        hf_model_name, trust_remote_code=True, **hf_overrides
+    bridge = bridge_from_hf_pretrained(
+        hf_model_name,
+        None,
+        trust_remote_code=True,
+        **hf_overrides,
     )
 
     # Export performs on CPU with proper distributed context

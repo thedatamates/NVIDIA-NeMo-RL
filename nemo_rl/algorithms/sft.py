@@ -588,6 +588,7 @@ def sft_train(
 
             print("\n📊 Training Results:")
             print(f"  • Loss: {float(metrics['loss']):.4f}")
+            print(f"  • Grad norm: {float(metrics['grad_norm']):.4f}")
             if "total_flops" in train_results:
                 total_tflops = (
                     train_results["total_flops"]

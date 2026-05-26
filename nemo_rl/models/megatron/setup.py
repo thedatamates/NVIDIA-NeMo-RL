@@ -20,7 +20,6 @@ import warnings
 from typing import Any, Callable, Optional, TypeVar
 
 import torch
-from megatron.bridge import AutoBridge
 from megatron.bridge.models.model_provider import get_model
 from megatron.bridge.peft.lora import LoRA
 from megatron.bridge.training import fault_tolerance
@@ -75,6 +74,10 @@ except ImportError:
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.distributed.named_sharding import NamedSharding
+from nemo_rl.models.megatron.bridge_factory import (
+    bridge_from_hf_config,
+    bridge_from_hf_pretrained,
+)
 from nemo_rl.models.megatron.community_import import import_model_from_hf_name
 from nemo_rl.models.megatron.config import ModelAndOptimizerState, RuntimeConfig
 from nemo_rl.models.megatron.draft.utils import (
@@ -89,7 +92,6 @@ from nemo_rl.models.policy.utils import (
 )
 
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
-
 
 def destroy_parallel_state():
     """Safely destroy parallel state and reset async call tracking.
@@ -422,7 +424,7 @@ def setup_model_config(
         hf_cfg = AutoConfig.from_pretrained(
             hf_model_name, trust_remote_code=True, **hf_config_overrides
         )
-        bridge_obj = AutoBridge.from_hf_config(hf_cfg)
+        bridge_obj = bridge_from_hf_config(hf_cfg, config["megatron_cfg"])
         model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
     else:
         # Locate the run_config.yaml.
@@ -488,6 +490,7 @@ def setup_model_config(
 
     # Apply performance settings
     _apply_performance_config(model_cfg, config)
+    _apply_downstream_force_config(model_cfg, config)
 
     # Validate optimizer configuration
     _validate_optimizer_config(config)
@@ -543,9 +546,6 @@ def _apply_parallelism_config(model_cfg: Any, config: PolicyConfig) -> None:
     if model_cfg.context_parallel_size > 1:
         assert config["sequence_packing"]["enabled"], (
             "Sequence Packing must be enabled to use Context Parallelism with MCore"
-        )
-        assert not config["megatron_cfg"].get("use_linear_ce_fusion_loss", False), (
-            "Context Parallelism is not supported with linear CE fusion loss, please set use_linear_ce_fusion_loss to false"
         )
 
 
@@ -734,6 +734,31 @@ def _apply_performance_config(model_cfg: Any, config: PolicyConfig) -> None:
                 "Setting fp8_param=True sometimes causes NaN token_mult_prob_error, please use with caution. "
                 "Refer to https://github.com/NVIDIA-NeMo/RL/issues/1164 for latest updates with this issue."
             )
+
+
+def _apply_downstream_force_config(model_cfg: Any, config: PolicyConfig) -> None:
+    """Apply Force-owned Megatron policy after cached run_config loading."""
+    force_config = config["megatron_cfg"].get("force_config")
+    if not isinstance(force_config, dict):
+        return
+
+    field_map = {
+        "max_seq_length": "seq_length",
+        "context_parallel_size": "context_parallel_size",
+        "recompute_granularity": "recompute_granularity",
+        "recompute_method": "recompute_method",
+        "recompute_num_layers": "recompute_num_layers",
+    }
+    for source_key, target_key in field_map.items():
+        if source_key in force_config:
+            setattr(model_cfg, target_key, force_config[source_key])
+
+    if "lora" in force_config:
+        setattr(model_cfg, "force_lora_config", force_config["lora"])
+
+    attention_backend = force_config.get("attention_backend")
+    if attention_backend is not None:
+        setattr(model_cfg, "force_attention_backend", str(attention_backend))
 
 
 def _validate_optimizer_config(config: PolicyConfig) -> None:
@@ -1419,8 +1444,10 @@ def finalize_megatron_setup(
     )
 
     dp_size = worker_sharding_annotations.get_axis_size("data_parallel")
-    megatron_bridge = AutoBridge.from_hf_pretrained(
-        hf_model_name, trust_remote_code=True
+    megatron_bridge = bridge_from_hf_pretrained(
+        hf_model_name,
+        config["megatron_cfg"],
+        trust_remote_code=True,
     )
 
     should_disable_forward_pre_hook = (
