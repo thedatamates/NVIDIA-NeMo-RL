@@ -205,6 +205,7 @@ def setup(
         optimizer_path=optimizer_path,
         init_optimizer=True,
         init_reference_model=False,
+        worker_extension_cls_fqn=policy_config.get("worker_extension_cls_fqn"),
     )
     # print the node IP and GPU ID of the policy workers for debugging
     policy.print_node_ip_and_gpu_id()
@@ -588,7 +589,6 @@ def sft_train(
 
             print("\n📊 Training Results:")
             print(f"  • Loss: {float(metrics['loss']):.4f}")
-            print(f"  • Grad norm: {float(metrics['grad_norm']):.4f}")
             if "total_flops" in train_results:
                 total_tflops = (
                     train_results["total_flops"]
