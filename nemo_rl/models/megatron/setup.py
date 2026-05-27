@@ -756,6 +756,9 @@ def _apply_downstream_force_config(model_cfg: Any, config: PolicyConfig) -> None
     if "lora" in force_config:
         setattr(model_cfg, "force_lora_config", force_config["lora"])
 
+    if "precision" in force_config:
+        setattr(model_cfg, "force_precision", force_config["precision"])
+
     attention_backend = force_config.get("attention_backend")
     if attention_backend is not None:
         setattr(model_cfg, "force_attention_backend", str(attention_backend))
