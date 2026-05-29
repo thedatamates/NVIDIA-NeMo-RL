@@ -47,6 +47,7 @@ from nemo_rl.algorithms.loss.utils import _pack_input_ids
 from nemo_rl.algorithms.utils import mask_out_neg_inf_logprobs
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
+    _get_tokens_on_this_cp_rank,
     allgather_cp_sharded_tensor,
     distributed_vocab_topk,
     from_parallel_logits_to_logprobs,
@@ -202,7 +203,13 @@ def forward_with_post_processing_fn(
                 roll_shift=-1,
             )
         else:
-            linear_ce_target_ids = input_ids_cp_sharded.roll(shifts=-1, dims=-1)
+            rolled_input_ids = input_ids.roll(shifts=-1, dims=-1)
+            linear_ce_target_ids = _get_tokens_on_this_cp_rank(
+                rolled_input_ids,
+                cp_rank=get_context_parallel_rank(),
+                cp_size=get_context_parallel_world_size(),
+                seq_dim=1,
+            )
 
     # Insert hook to capture hidden states and embeddings for draft model training if draft_model is provided
     capture_context, capture = get_capture_context(model, enable_hidden_capture)

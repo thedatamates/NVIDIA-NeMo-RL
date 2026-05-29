@@ -182,6 +182,10 @@ def get_microbatch_iterator(
     else:
         raw_iterator = data.make_microbatch_iterator(mbs)
         data_iterator_len = data.size // mbs
+        pad_full_seq_to = _get_unpacked_sequence_pad_to_for_megatron(
+            cfg["megatron_cfg"],
+            seq_dim_size,
+        )
 
     # Wrap the raw iterator with processing
     processed_iterator = make_processed_microbatch_iterator(
@@ -270,6 +274,12 @@ def process_microbatch(
             position_ids = None
             attention_mask = None
         else:
+            if pad_full_seq_to is not None and input_ids.shape[1] < pad_full_seq_to:
+                input_ids = torch.nn.functional.pad(
+                    input_ids,
+                    (0, pad_full_seq_to - input_ids.shape[1]),
+                    value=0,
+                )
             input_ids_cp_sharded = input_ids
             attention_mask, _, position_ids = get_ltor_masks_and_position_ids(
                 data=input_ids,
@@ -553,8 +563,6 @@ def _get_pack_sequence_parameters_for_megatron(
     sp = megatron_cfg["sequence_parallel"]
     pp_size = megatron_cfg["pipeline_model_parallel_size"]
     cp_size = megatron_cfg["context_parallel_size"]
-    fp8_cfg = megatron_cfg.get("fp8_cfg", None) or {}
-    use_fp8 = fp8_cfg.get("enabled", False)
 
     # individual sequence needs to be splitted to CP domain, and to TP domain when SP is enabled.
     minimum_pad_factor = 1
@@ -570,35 +578,9 @@ def _get_pack_sequence_parameters_for_megatron(
         f"    - If both are enabled, the minimum pad factor is `cp_size * 2 * tp_size`."
     )
 
-    # packed sequence length, after sharding to TP and CP domains, needs to be divisible
-    # by a recipe-dependent divisor:
-    #   blockwise FP8 : 128  (cublas block size)
-    #   MXFP8         :  32  (MXFP8 block size)
-    #   other FP8     :  16
-    #   HybridEP+flex : 128  (MAX_NUM_OF_TOKENS_PER_RANK must be divisible by
-    #                         NUM_OF_TOKENS_PER_CHUNK=128 in deep_ep JIT kernels)
-    # When multiple constraints apply, take the max (128 is a multiple of 32/16).
-    divisor = 1
-    if use_fp8:
-        if fp8_cfg["fp8_recipe"] == "blockwise":
-            divisor = max(divisor, 128)
-        elif fp8_cfg["fp8_recipe"] == "mxfp8":
-            divisor = max(divisor, 32)
-        else:
-            divisor = max(divisor, 16)
-    if (
-        megatron_cfg.get("moe_token_dispatcher_type") == "flex"
-        and megatron_cfg.get("moe_flex_dispatcher_backend") == "hybridep"
-    ):
-        divisor = max(divisor, 128)
-    if divisor > 1:
-        pad_packed_seq_to_multiple_of = divisor
-        if cp_size > 1:
-            pad_packed_seq_to_multiple_of *= cp_size * 2
-        if tp_size > 1 and sp:
-            pad_packed_seq_to_multiple_of *= tp_size
-    else:
-        pad_packed_seq_to_multiple_of = 1
+    pad_packed_seq_to_multiple_of = _get_model_sequence_pad_multiple_for_megatron(
+        megatron_cfg,
+    )
 
     # when PP is used, all sequences must have the same length, so we need to pad the packed sequence to the max sequence length in the batch.
     if pp_size > 1:
@@ -617,6 +599,63 @@ def _get_pack_sequence_parameters_for_megatron(
         pad_packed_seq_to_multiple_of,
         pad_packed_seq_to,
     )
+
+
+def _get_unpacked_sequence_pad_to_for_megatron(
+    megatron_cfg: dict,
+    seq_len: int,
+) -> int | None:
+    pad_multiple = _get_model_sequence_pad_multiple_for_megatron(megatron_cfg)
+    if pad_multiple <= 1:
+        return None
+    padded_seq_len = _round_up_to_multiple(seq_len, pad_multiple)
+    if padded_seq_len == seq_len:
+        return None
+    return padded_seq_len
+
+
+def _get_model_sequence_pad_multiple_for_megatron(megatron_cfg: dict) -> int:
+    tp_size = megatron_cfg["tensor_model_parallel_size"]
+    sp = megatron_cfg["sequence_parallel"]
+    cp_size = megatron_cfg["context_parallel_size"]
+    fp8_cfg = megatron_cfg.get("fp8_cfg", None) or {}
+    use_fp8 = fp8_cfg.get("enabled", False)
+    fp4_cfg = megatron_cfg.get("fp4_cfg", None) or {}
+    use_fp4 = fp4_cfg.get("enabled", False)
+
+    # Sequence length, after sharding to TP and CP domains, needs to be divisible
+    # by a recipe-dependent divisor:
+    #   blockwise FP8 : 128  (cublas block size)
+    #   MXFP8         :  32  (MXFP8 block size)
+    #   other FP8     :  16
+    #   NVFP4         :  16  (TE input block size)
+    #   HybridEP+flex : 128  (MAX_NUM_OF_TOKENS_PER_RANK must be divisible by
+    #                         NUM_OF_TOKENS_PER_CHUNK=128 in deep_ep JIT kernels)
+    # When multiple constraints apply, take the max (128 is a multiple of 32/16).
+    divisor = 1
+    if use_fp8:
+        if fp8_cfg["fp8_recipe"] == "blockwise":
+            divisor = max(divisor, 128)
+        elif fp8_cfg["fp8_recipe"] == "mxfp8":
+            divisor = max(divisor, 32)
+        else:
+            divisor = max(divisor, 16)
+    if use_fp4:
+        divisor = max(divisor, 16)
+    if (
+        megatron_cfg.get("moe_token_dispatcher_type") == "flex"
+        and megatron_cfg.get("moe_flex_dispatcher_backend") == "hybridep"
+    ):
+        divisor = max(divisor, 128)
+    if divisor <= 1:
+        return 1
+
+    pad_multiple = divisor
+    if cp_size > 1:
+        pad_multiple *= cp_size * 2
+    if tp_size > 1 and sp:
+        pad_multiple *= tp_size
+    return pad_multiple
 
 
 def _unpack_sequences_from_megatron(
